@@ -5,17 +5,14 @@
 AS5600 as5600(&Wire1);
 AS5600 as5601(&Wire);
 
-// ---------------------------------------------------------------------------
-// Angle tracker: накапливает угол с учётом перехода через 0/4096
-// ---------------------------------------------------------------------------
+#define LED_PIN 15
+
 struct AngleTracker
 {
     double ratio;
     double last_raw = NAN;
     double accum_raw = 0;
-
     explicit AngleTracker(double r) : ratio(r) {}
-
     double update(double raw)
     {
         if (isnan(last_raw))
@@ -24,74 +21,88 @@ struct AngleTracker
             accum_raw = raw;
         }
         double d = raw - last_raw;
-        if (d > 2048.0)      d -= 4096.0;
-        else if (d < -2048.0) d += 4096.0;
+        if (d > 2048.0)
+            d -= 4096.0;
+        else if (d < -2048.0)
+            d += 4096.0;
         accum_raw += d;
         last_raw = raw;
-        return accum_raw * (360.0 / 4096.0) / ratio;
+        return angle();
     }
+    double angle() const { return accum_raw * (360.0 / 4096.0) / ratio; }
 };
 
-AngleTracker trk0(2.4);
-AngleTracker trk1(1.0);
+AngleTracker trk0(2.4); // энкодер на валу мотора 0 (редуктор 2.4)
+AngleTracker trk1(1.0); // энкодер на валу сустава 1
 
-// ---------------------------------------------------------------------------
-// PID (с простым anti-windup по насыщению)
-// ---------------------------------------------------------------------------
+bool magnet_streaming = false;
+uint32_t magnet_stream_last_ms = 0;
+
+// ============================================================
+// PID
+// ============================================================
 struct PID
 {
     double kp = 0, ki = 0, kd = 0;
-    double i_limit = 20.0;
+    double i_limit = 40.0;
     double I = 0;
     double last_err = 0;
     double u = 0;
     bool have_last = false;
-
-    void reset() { I = 0; last_err = 0; have_last = false; }
-
+    void reset()
+    {
+        I = 0;
+        last_err = 0;
+        have_last = false;
+    }
     double calc(double target, double actual, double dt, double sat_limit = 1e18)
     {
         double err = target - actual;
-        while (err >  180.0) err -= 360.0;
-        while (err < -180.0) err += 360.0;
-
+        while (err > 180.0)
+            err -= 360.0;
+        while (err < -180.0)
+            err += 360.0;
         if (dt > 0.0 && ki != 0.0 && fabs(u) < sat_limit)
         {
             I += err * ki * dt;
             I = constrain(I, -i_limit, i_limit);
         }
-
         double D = 0.0;
-        if (have_last && dt > 0.0) D = (err - last_err) / dt * kd;
-        last_err  = err;
+        if (have_last && dt > 0.0)
+            D = (err - last_err) / dt * kd;
+        last_err = err;
         have_last = true;
         u = err * kp + I + D;
         return u;
     }
 };
 
-// ---------------------------------------------------------------------------
+// Непрерывное удержание двух суставов, обслуживается из loop().
+bool hold_active = false;
+double hold_target0 = 0.0;
+double hold_target1 = 0.0;
+PID hold_pid0, hold_pid1;
+uint32_t hold_prev_us = 0;
+
+// ============================================================
 // Stepper
-// ---------------------------------------------------------------------------
+// ============================================================
 struct Stepper
 {
-    int8_t   motor_sign   = 1;
-    double   speed_micro  = 0;
+    int8_t motor_sign = 1;
+    double speed_micro = 0;
     uint32_t next_step_us = 0;
-    bool     level        = false;
-    int8_t   latched_dir  = 0;
-
-    int32_t  total_steps  = 0;   // кумулятивный счётчик всех выданных импульсов STEP
-
-    int PIN_DIR  = 22;
+    bool level = false;
+    int8_t latched_dir = 0;
+    int32_t total_steps = 0;
+    int PIN_DIR = 22;
     int PIN_STEP = 26;
-
-    bool    step_mode   = false;
+    bool step_mode = false;
     int32_t steps_to_go = 0;
 
     void set_speed(double s)
     {
-        step_mode   = false;
+        step_mode = false;
         steps_to_go = 0;
         speed_micro = s;
         if (fabs(s) < 1.0 && level)
@@ -100,66 +111,64 @@ struct Stepper
             level = false;
         }
     }
-
     void stop()
     {
-        step_mode   = false;
+        step_mode = false;
         steps_to_go = 0;
         speed_micro = 0.0;
-        if (level) { digitalWrite(PIN_STEP, LOW); level = false; }
+        if (level)
+        {
+            digitalWrite(PIN_STEP, LOW);
+            level = false;
+        }
     }
-
     void move_steps(int32_t n, double speed)
     {
-        if (n == 0) { stop(); return; }
-        step_mode    = true;
-        steps_to_go  = n;
-        speed_micro  = (n > 0 ? 1.0 : -1.0) * fabs(speed);
+        if (n == 0)
+        {
+            stop();
+            return;
+        }
+        step_mode = true;
+        steps_to_go = n;
+        speed_micro = (n > 0 ? 1.0 : -1.0) * fabs(speed);
         next_step_us = micros();
     }
-
-    bool    is_moving()  const { return step_mode; }
-    int32_t steps_left() const { return steps_to_go; }
-
-    bool move_steps_blocking(int32_t n, double speed, uint32_t timeout_ms = 60000)
-    {
-        move_steps(n, speed);
-        uint32_t t0 = millis();
-        while (step_mode)
-        {
-            poll();
-            if ((uint32_t)(millis() - t0) > timeout_ms) { stop(); return false; }
-        }
-        return true;
-    }
+    bool is_moving() const { return step_mode; }
 
     void poll()
     {
         if (step_mode && steps_to_go == 0)
         {
-            if (level) { digitalWrite(PIN_STEP, LOW); level = false; }
+            if (level)
+            {
+                digitalWrite(PIN_STEP, LOW);
+                level = false;
+            }
             speed_micro = 0;
-            step_mode   = false;
+            step_mode = false;
             return;
         }
-
-        if (fabs(speed_micro) < 1.0) return;
-
+        if (fabs(speed_micro) < 1.0)
+            return;
         uint32_t now = micros();
         uint32_t period_us = (uint32_t)(1e6 / fabs(speed_micro));
-        if (period_us < 6) period_us = 6;
-
+        if (period_us < 6)
+            period_us = 6;
         if ((int32_t)(now - next_step_us) > (int32_t)(period_us * 16))
         {
             next_step_us = now;
-            if (level) { digitalWrite(PIN_STEP, LOW); level = false; }
+            if (level)
+            {
+                digitalWrite(PIN_STEP, LOW);
+                level = false;
+            }
         }
-
         for (int i = 0; i < 16; i++)
         {
             now = micros();
-            if ((int32_t)(now - next_step_us) < 0) break;
-
+            if ((int32_t)(now - next_step_us) < 0)
+                break;
             if (!level)
             {
                 int8_t dir = (speed_micro > 0 ? 1 : -1) * motor_sign;
@@ -170,11 +179,8 @@ struct Stepper
                 }
                 digitalWrite(PIN_STEP, HIGH);
                 level = true;
-
                 total_steps += (speed_micro > 0 ? 1 : -1);
-
                 next_step_us += 3;
-
                 if (step_mode)
                 {
                     steps_to_go += (speed_micro > 0 ? -1 : 1);
@@ -192,494 +198,893 @@ struct Stepper
     }
 };
 
-Stepper step1;
-Stepper step2;
-Stepper step3;
+Stepper step1, step2, step3;
 
-// ---------------------------------------------------------------------------
-// Утилиты
-// ---------------------------------------------------------------------------
+// ============================================================
+// Kinematics
+// ============================================================
 static double wrap180(double e)
 {
-    while (e >  180.0) e -= 360.0;
-    while (e < -180.0) e += 360.0;
+    while (e > 180.0)
+        e -= 360.0;
+    while (e < -180.0)
+        e += 360.0;
     return e;
 }
 
-// ---------------------------------------------------------------------------
-// Обратная кинематика плоского 2-звенника
-// ---------------------------------------------------------------------------
 struct IKResult
 {
     double theta0;
     double theta1;
-    bool   ok;
+    bool ok;
 };
 
-IKResult solveIK(double x, double y,
-                 double L1 = 150.0, double L2 = 150.0,
-                 bool elbow_up = false)
+IKResult solveIK(double x, double y, double L1 = 150, double L2 = 150, bool elbow_up = false)
 {
     IKResult r{0.0, 0.0, false};
-
     double r2 = x * x + y * y;
     double rr = sqrt(r2);
-
-    if (rr > L1 + L2 - 0.1)       return r;
-    if (rr < fabs(L1 - L2) + 0.1) return r;
-
+    if (rr > L1 + L2 - 0.1)
+        return r;
+    if (rr < fabs(L1 - L2) + 0.1)
+        return r;
     double c1 = (r2 - L1 * L1 - L2 * L2) / (2.0 * L1 * L2);
     c1 = constrain(c1, -1.0, 1.0);
-
     double t1 = acos(c1);
-    if (!elbow_up) t1 = -t1;
-
-    double t0 = atan2(y, x)
-              - atan2(L2 * sin(t1), L1 + L2 * cos(t1));
-
+    if (!elbow_up)
+        t1 = -t1;
+    double t0 = atan2(y, x) - atan2(L2 * sin(t1), L1 + L2 * cos(t1));
     r.theta0 = t0 * 180.0 / M_PI;
     r.theta1 = t1 * 180.0 / M_PI;
-    r.ok     = true;
+    r.ok = true;
     return r;
 }
 
-// ---------------------------------------------------------------------------
-// set_link: синхронное движение двух звеньев
-// ---------------------------------------------------------------------------
-bool set_link(double target0, double target1,
-              double speed_dps = 400.0,
-              uint32_t timeout_ms = 60000)
+void forwardKinematics(double a0_deg, double a1_deg, double &y, double &z,
+                       double L1 = 150, double L2 = 150)
 {
-    const double STEPS_FULL = 200.0;
-    const double MICROSTEPS = 2.0;
+    double t0 = a0_deg * M_PI / 180.0;
+    double t1 = a1_deg * M_PI / 180.0;
+    y = L1 * cos(t0) + L2 * cos(t0 + t1);
+    z = L1 * sin(t0) + L2 * sin(t0 + t1);
+}
 
-    const double k0 = trk0.ratio;
-    const double k1 = trk1.ratio;
+// ============================================================
+// Belt coupling: k зависит от a0 (эмпирически из калибровки)
+// Значения из твоей v2-калибровки по forward-замерам:
+//   a0 ≈ 20° → k ≈ -0.26
+//   a0 ≈ 45° → k ≈ -0.55
+//   a0 ≈ 70° → k ≈ -0.52
+// Экстраполируем на границы 0 и 90.
+// ============================================================
+double belt_k_at(double a0_deg)
+{
+    static const double A[] = {0.0, 20.0, 45.0, 70.0, 90.0};
+    static const double K[] = {-0.20, -0.26, -0.55, -0.52, -0.45};
+    double a = fabs(a0_deg);
+    if (a <= A[0])
+        return K[0];
+    if (a >= A[4])
+        return K[4];
+    for (int i = 0; i < 4; i++)
+    {
+        if (a <= A[i + 1])
+        {
+            double t = (a - A[i]) / (A[i + 1] - A[i]);
+            return K[i] + (K[i + 1] - K[i]) * t;
+        }
+    }
+    return K[4];
+}
 
-    const double SPD0 = STEPS_FULL * MICROSTEPS * k0 / 360.0;
-    const double SPD1 = STEPS_FULL * MICROSTEPS * k1 / 360.0;
+inline double joint1_eff(double /*a0*/, double a1) { return a1; }
 
-    const double TOL0 = 0.6 * 360.0 / (STEPS_FULL * MICROSTEPS * k0);
-    const double TOL1 = 0.6 * 360.0 / (STEPS_FULL * MICROSTEPS * k1);
+static const double STEPS_PER_DEG_M0 = 6400.0 * 2.4 / 360.0;
+static const double STEPS_PER_DEG_M1 = 6400.0 * 80.0 / 36.0 / 360.0;
+static const double VMAX_M0 = 3000.0;
+static const double VMAX_M1 = 3000.0;
 
-    const double KP_REF       = 300.0;
-    const double FF_TAPER     = 15.0;
-    const double FF_FOLL_GAIN = 1.08;
-    const double CAP_LEAD     = 1.30;
-    const double CAP_FOLL     = 2.20;
-    const double RAMP_MS      = 250.0;
-    const double VEL_WIN_US   = 10000;
+double gx = 0, gy = 0, gz = 0;
+double x_position = 0;
+bool x_homed = false;
+int mmtostepx(double mm) { return -(int)(160.0 * mm); }
+void grab() { digitalWrite(14, 1); }
+void release() { digitalWrite(14, 0); }
+void togleMag() { digitalWrite(14, !digitalRead(14)); }
 
-    double a0_start = trk0.update(as5600.readAngle());
-    double a1_start = trk1.update(as5601.readAngle());
-    double d0 = wrap180(target0 - a0_start);
-    double d1 = wrap180(target1 - a1_start);
-    if (fabs(d0) < 0.01 && fabs(d1) < 0.01)
-        return true;
-
-    bool lead0 = (fabs(d0) * k0) >= (fabs(d1) * k1);
-
-    double d_lead = lead0 ? d0 : d1;
-    double d_foll = lead0 ? d1 : d0;
-    double t_lead = lead0 ? target0 : target1;
-    double t_foll = lead0 ? target1 : target0;
-    double aL_st  = lead0 ? a0_start : a1_start;
-    double aF_st  = lead0 ? a1_start : a0_start;
-
-    const double SPD_L  = lead0 ? SPD0 : SPD1;
-    const double SPD_F  = lead0 ? SPD1 : SPD0;
-    const double k_lead = lead0 ? k0 : k1;
-    const double k_foll = lead0 ? k1 : k0;
-    const double TOL_L  = lead0 ? TOL0 : TOL1;
-    const double TOL_F  = lead0 ? TOL1 : TOL0;
-
-    const double V_L = speed_dps * SPD_L;
-    const double V_F = speed_dps * SPD_F;
-
-    const double KP_L = KP_REF * k_lead;
-    const double KP_F = KP_REF * k_foll;
-
-    bool lead_moving = fabs(d_lead) >= 0.01;
-
-    double ff_ratio = (fabs(d_lead) > 1e-9) ? (d_foll / d_lead) : 0.0;
-
-    const double V_LEAD_CAP = V_L * CAP_LEAD;
-    const double V_FOLL_CAP = V_F * fmax(1.0, fabs(ff_ratio)) * CAP_FOLL;
-
-    PID pid_lead, pid_foll;
-    pid_lead.kp = KP_L;
-    pid_foll.kp = KP_F;
-    pid_foll.ki = 20.0;
-    pid_foll.i_limit = 0.12 * V_F * fmax(1.0, fabs(ff_ratio));
-
-    uint32_t t_start = millis();
-    uint32_t last_us = micros();
-
-    uint32_t last_vs_us = micros();
-    double   a_lead_vs  = NAN;
-    double   v_lead     = 0.0;
-
-    uint32_t dbg_it = 0, dbg_ms = millis(), dbg_last = 0;
-    double   sum0 = 0, sum1 = 0, max_ef = 0;
-
+void set_link(double target_ang0, double target_ang1, uint32_t timeout_ms = 10000)
+{
+    PID p0, p1;
+    p0.kp = 80;
+    p1.kp = 80;
+    uint32_t t_prev_us = micros();
+    uint32_t t0 = millis();
     while (true)
     {
-        uint32_t now_us = micros();
-        double   dt     = (now_us - last_us) * 1e-6;
-        last_us = now_us;
-        if (dt <= 0.0) continue;
-
-        double a0 = trk0.update(as5600.readAngle());
-        double a1 = trk1.update(as5601.readAngle());
-        double a_lead = lead0 ? a0 : a1;
-        double a_foll = lead0 ? a1 : a0;
-
-        if ((uint32_t)(now_us - last_vs_us) >= (uint32_t)VEL_WIN_US)
-        {
-            double dtv = (now_us - last_vs_us) * 1e-6;
-            if (!isnan(a_lead_vs))
-                v_lead = (a_lead - a_lead_vs) / dtv;
-            a_lead_vs  = a_lead;
-            last_vs_us = now_us;
-        }
-
-        double progress = lead_moving ? (a_lead - aL_st) / d_lead : 1.0;
-        if (progress < 0.0) progress = 0.0;
-        if (progress > 1.0) progress = 1.0;
-
-        double ideal_foll = aF_st + d_foll * progress;
-        double e_lead = wrap180(t_lead - a_lead);
-        double e_foll = wrap180(ideal_foll - a_foll);
-
-        if (progress >= 1.0 && fabs(e_lead) < TOL_L && fabs(e_foll) < TOL_F)
-        {
-            step1.stop();
-            step2.stop();
-            return true;
-        }
-        if ((uint32_t)(millis() - t_start) > timeout_ms)
-        {
-            step1.stop();
-            step2.stop();
-            return false;
-        }
-
-        double ramp = fmin(1.0, (double)(millis() - t_start) / RAMP_MS);
-
-        double taper_lead = fmin(1.0, fabs(e_lead) / FF_TAPER);
-        double v_ff_lead = lead_moving
-                         ? ((e_lead >= 0.0 ? +1.0 : -1.0) * V_L * taper_lead)
-                         : 0.0;
-
-        double v_ff_foll = (v_lead * ff_ratio * SPD_F) * FF_FOLL_GAIN;
-
-        double u_lead = lead_moving ? pid_lead.calc(t_lead,     a_lead, dt, V_LEAD_CAP) : 0.0;
-        double u_foll =               pid_foll.calc(ideal_foll, a_foll, dt, V_FOLL_CAP);
-
-        double s_lead = v_ff_lead + u_lead * 2.0;
-        double s_foll = v_ff_foll + u_foll * 2.0;
-
-        double cap_lead_now = V_LEAD_CAP * ramp;
-        double cap_foll_now = V_FOLL_CAP * ramp;
-        s_lead = constrain(s_lead, -cap_lead_now, cap_lead_now);
-        s_foll = constrain(s_foll, -cap_foll_now, cap_foll_now);
-
-        if (fabs(s_lead) < 3.0) s_lead = 0.0;
-        if (fabs(s_foll) < 3.0) s_foll = 0.0;
-
-        double s0 = lead0 ? s_lead : s_foll;
-        double s1 = lead0 ? s_foll : s_lead;
-
-        step1.set_speed(s0);
-        step2.set_speed(s1);
         step1.poll();
         step2.poll();
         step3.poll();
+        trk0.update(as5600.readAngle());
+        trk1.update(as5601.readAngle());
+        uint32_t now_us = micros();
+        double dt = (now_us - t_prev_us) * 1e-6;
+        t_prev_us = now_us;
+        double a0w = wrap180(trk0.angle());
+        double a1w = wrap180(trk1.angle());
+        p0.calc(target_ang0, a0w, dt);
+        p1.calc(target_ang1, a1w, dt);
+        step1.set_speed(constrain(p0.u, -VMAX_M0, VMAX_M0));
+        step2.set_speed(constrain(p1.u, -VMAX_M1, VMAX_M1));
+        double e0 = wrap180(target_ang0 - a0w);
+        double e1 = wrap180(target_ang1 - a1w);
+        if (fabs(e0) + fabs(e1) <= 0.5)
+            break;
+        if (millis() - t0 > timeout_ms)
+            break;
+    }
+    step1.stop();
+    step2.stop();
+}
 
-        dbg_it++;
-        sum0 += fabs(s0);
-        sum1 += fabs(s1);
-        if (fabs(e_foll) > max_ef) max_ef = fabs(e_foll);
-        uint32_t m = millis();
-        if (m - dbg_ms >= 1000)
+void moveAxis0Only(double a0_target, uint32_t timeout_ms = 4000)
+{
+    PID p0;
+    p0.kp = 80;
+    uint32_t t_prev_us = micros();
+    uint32_t t0 = millis();
+    while (true)
+    {
+        step1.poll();
+        step3.poll();
+        trk0.update(as5600.readAngle());
+        uint32_t now_us = micros();
+        double dt = (now_us - t_prev_us) * 1e-6;
+        t_prev_us = now_us;
+        double a0w = wrap180(trk0.angle());
+        p0.calc(a0_target, a0w, dt);
+        step1.set_speed(constrain(p0.u, -VMAX_M0, VMAX_M0));
+        if (fabs(wrap180(a0_target - a0w)) < 0.5)
+            break;
+        if (millis() - t0 > timeout_ms)
+            break;
+    }
+    step1.stop();
+}
+
+void moveAxis1Only(double a1_target, uint32_t timeout_ms = 4000)
+{
+    PID p1;
+    p1.kp = 80;
+    uint32_t t_prev_us = micros();
+    uint32_t t0 = millis();
+    while (true)
+    {
+        step2.poll();
+        step3.poll();
+        trk1.update(as5601.readAngle());
+        uint32_t now_us = micros();
+        double dt = (now_us - t_prev_us) * 1e-6;
+        t_prev_us = now_us;
+        double a1w = wrap180(trk1.angle());
+        p1.calc(a1_target, a1w, dt);
+        step2.set_speed(constrain(p1.u, -VMAX_M1, VMAX_M1));
+        if (fabs(wrap180(a1_target - a1w)) < 0.5)
+            break;
+        if (millis() - t0 > timeout_ms)
+            break;
+    }
+    step2.stop();
+}
+
+bool calib0(uint32_t timeout_ms = 20000)
+{
+    // Концевик подключён к GND: INPUT_PULLUP, активный уровень LOW.
+    // До подтверждённого HOME координату X считать неизвестной.
+    x_homed = false;
+    step3.stop();
+
+    const uint32_t started = millis();
+    step3.set_speed(10000); // Направление поиска оставлено как в исходной прошивке.
+    while (digitalRead(0) == HIGH)
+    {
+        step3.poll();
+        if (millis() - started >= timeout_ms)
         {
-            if (Serial.availableForWrite() >= 100)
-            {
-                uint32_t n = dbg_it - dbg_last;
-                Serial.print("Hz=");    Serial.print(n * 1000.0 / (m - dbg_ms), 0);
-                Serial.print(" |s0|="); Serial.print(sum0 / n, 0);
-                Serial.print(" |s1|="); Serial.print(sum1 / n, 0);
-                Serial.print(" capF="); Serial.print(V_FOLL_CAP, 0);
-                Serial.print(" vL=");   Serial.print(v_lead, 1);
-                Serial.print(" ffF=");  Serial.print(v_ff_foll, 0);
-                Serial.print(" maxEf=");Serial.println(max_ef, 2);
-            }
-            dbg_ms   = m;
-            dbg_last = dbg_it;
-            sum0 = sum1 = 0;
-            max_ef = 0;
+            step3.stop();
+            Serial.println(F("ERROR: HOME timeout; check switch and X direction"));
+            return false;
         }
     }
+    step3.stop();
+
+    // Проверка стабильного срабатывания, чтобы не принять помеху за HOME.
+    delay(30);
+    if (digitalRead(0) != LOW)
+    {
+        Serial.println(F("ERROR: HOME switch unstable"));
+        return false;
+    }
+
+    trk0.update(as5600.readAngle());
+    trk1.update(as5601.readAngle());
+    forwardKinematics(trk0.angle(), trk1.angle(), gy, gz);
+    gx = 0.0;
+    x_position = 0.0;
+    x_homed = true;
+    Serial.println(F("XHOME:0"));
+    return true;
 }
 
-// ---------------------------------------------------------------------------
-// mm → шаги для X
-// ---------------------------------------------------------------------------
-int mmtostepx(double mm){
-    return -(200 * 32 / 2 / 20) * mm;
-}
-
-void movex(double mm){
-    step3.move_steps(mmtostepx(mm), 20000);
-}
-
-// ---------------------------------------------------------------------------
-// Глобальная (абсолютная) позиция X
-// ---------------------------------------------------------------------------
-int32_t x_home_steps = 0;   // step3.total_steps в момент calib0
-bool    x_homed      = false;
-
-// Текущая абсолютная позиция X в мм. 0 = точка, где сработал концевик.
-double current_x_mm()
+void calibrateBeltK()
 {
-    if (!x_homed) return 0.0;
-    return (double)(step3.total_steps - x_home_steps) / mmtostepx(1.0);
+
+    const double A0_TESTS[] = {20, 45, 70};
+    const double A1_TESTS[] = {-120, -80, -40, 0};
+
+    set_link(45, -60, 8000);
+    delay(600);
+
+    // bucket[0] ≈ 20°, bucket[1] ≈ 45°, bucket[2] ≈ 70°
+    double k_bucket[3] = {0, 0, 0};
+    int n_bucket[3] = {0, 0, 0};
+
+    for (double a1_test : A1_TESTS)
+    {
+        for (int bi = 0; bi < 3; bi++)
+        {
+            double a0_test = A0_TESTS[bi];
+
+            // ---- forward +10° ----
+            set_link(a0_test, a1_test, 8000);
+            delay(500);
+            trk0.update(as5600.readAngle());
+            trk1.update(as5601.readAngle());
+            double a0_s = trk0.angle(), a1_s = trk1.angle();
+            step2.stop();
+            delay(60);
+            moveAxis0Only(a0_test + 10.0, 4000);
+            delay(200);
+            trk0.update(as5600.readAngle());
+            trk1.update(as5601.readAngle());
+            double d0_f = trk0.angle() - a0_s;
+            double d1_f = trk1.angle() - a1_s;
+
+            // ---- reverse −10° (sanity check) ----
+            set_link(a0_test, a1_test, 8000);
+            delay(500);
+            trk0.update(as5600.readAngle());
+            trk1.update(as5601.readAngle());
+            a0_s = trk0.angle();
+            a1_s = trk1.angle();
+            step2.stop();
+            delay(60);
+            moveAxis0Only(a0_test - 10.0, 4000);
+            delay(200);
+            trk0.update(as5600.readAngle());
+            trk1.update(as5601.readAngle());
+            double d0_r = trk0.angle() - a0_s;
+            double d1_r = trk1.angle() - a1_s;
+
+            const char *reason = nullptr;
+            if (d0_f * d0_r > 0)
+                reason = "same dir";
+            else if (fabs(fabs(d0_f) - fabs(d0_r)) > 2.0)
+                reason = "|d0| mismatch";
+            else if (fabs(d0_f) < 5)
+                reason = "small d0";
+            else if (fabs(d1_f) > 12)
+                reason = "fwd d1 too big";
+
+            if (!reason)
+            {
+                // reverse только для проверки знака (связь есть)
+                if (d1_f * d1_r > 0)
+                {
+                    reason = "no belt signature";
+                }
+            }
+
+            if (!reason)
+            {
+                double k_f = d1_f / d0_f;
+                if (fabs(k_f) > 1.2)
+                {
+                    reason = "|k|>1.2";
+                }
+                else
+                {
+                    k_bucket[bi] += k_f;
+                    n_bucket[bi]++;
+                }
+            }
+        }
+    }
+
+    set_link(45, -60, 8000);
 }
 
-// ---------------------------------------------------------------------------
-// move_xyz: синхронное движение по X (относительно) + двум звеньям
-// ---------------------------------------------------------------------------
-bool move_xyz(double x_mm, double target0, double target1,
-              double speed_dps   = 400.0,
-              double X_VMAX      = 20000.0,
-              uint32_t timeout_ms = 60000)
+// Перемещение только линейной оси X. Не вызывает IK и не трогает суставные оси.
+void moveXOnly(double x_target, double feed_mm_s = 60.0,
+               uint32_t timeout_ms = 15000)
 {
-    const double STEPS_FULL = 200.0;
-    const double MICROSTEPS = 2.0;
+    if (!x_homed)
+    {
+        Serial.println(F("ERROR: X not homed; send HOME first"));
+        return;
+    }
+    const double dx = x_target - gx;
+    const int32_t steps_x = mmtostepx(dx);
 
-    const double SPD0 = STEPS_FULL * MICROSTEPS * trk0.ratio / 360.0;
-    const double SPD1 = STEPS_FULL * MICROSTEPS * trk1.ratio / 360.0;
+    if (steps_x == 0)
+    {
+        gx = x_target;
+        x_position = gx;
+        return;
+    }
 
-    double a0_st = trk0.update(as5600.readAngle());
-    double a1_st = trk1.update(as5601.readAngle());
+    double speed = fabs((double)steps_x) * feed_mm_s / fabs(dx);
+    if (speed > 40000.0)
+        speed = 40000.0;
 
-    double d0  = wrap180(target0 - a0_st);
-    double d1  = wrap180(target1 - a1_st);
-    int32_t dx = mmtostepx(x_mm);
+    step3.move_steps(steps_x, speed);
 
-    double d0_ms = d0 * SPD0;
-    double d1_ms = d1 * SPD1;
-    double dx_ms = (double)dx;
+    const uint32_t started = millis();
+    while (step3.is_moving())
+    {
+        step3.poll();
+        if (millis() - started >= timeout_ms)
+        {
+            step3.stop();
+            x_homed = false; // После тайм-аута фактическое положение неизвестно.
+            Serial.println(F("ERROR: MOVEX timeout; X position invalid, HOME required"));
+            return;
+        }
+    }
 
-    double dist[3] = { fabs(d0_ms), fabs(d1_ms), fabs(dx_ms) };
-    if (dist[0] < 0.5 && dist[1] < 0.5 && dist[2] < 0.5) return true;
+    step3.stop();
+    gx = x_target;
+    x_position = gx;
+}
 
-    double vmax[3] = { speed_dps * SPD0, speed_dps * SPD1, X_VMAX };
-    double t[3]    = { dist[0] / vmax[0], dist[1] / vmax[1], dist[2] / vmax[2] };
+void move(double x1, double y1, double z1,
+          double feed_mm_s = 60.0,
+          uint32_t timeout_ms = 15000)
+{
+    if (!x_homed)
+    {
+        Serial.println(F("ERROR: X not homed; send HOME first"));
+        return;
+    }
+    double x0 = gx, y0 = gy, z0 = gz;
+    double dx = x1 - x0, dy = y1 - y0, dz = z1 - z0;
+    IKResult ik_end = solveIK(y1, z1);
+    if (!ik_end.ok)
+    {
+        Serial.println(F("IK fail"));
+        return;
+    }
+    double dist = sqrt(dx * dx + dy * dy + dz * dz);
+    if (dist < 1e-3)
+        return;
+    double T = dist / feed_mm_s;
+    if (T < 0.05)
+        T = 0.05;
 
-    int lead = 0;
-    if (t[1] > t[lead]) lead = 1;
-    if (t[2] > t[lead]) lead = 2;
+    trk0.update(as5600.readAngle());
+    trk1.update(as5601.readAngle());
+    double start_a0 = trk0.angle();
+    double start_a1 = trk1.angle();
 
-    double d_ms[3] = { d0_ms, d1_ms, dx_ms };
-    if (fabs(d_ms[lead]) < 1e-6) return true;
+    bool use_cartesian = solveIK(y0, z0).ok;
+    if (!use_cartesian)
+        Serial.println(F("IK fail"));
 
-    Serial.print("start: t0="); Serial.print(t[0], 2);
-    Serial.print(" t1=");       Serial.print(t[1], 2);
-    Serial.print(" tX=");       Serial.print(t[2], 2);
-    Serial.print(" lead=");     Serial.println(lead);
-
-    if (dx != 0) {
-        step3.step_mode   = true;
-        step3.steps_to_go = dx;
-        step3.speed_micro = 0;
-        step3.next_step_us = micros();
-    } else {
+    int32_t steps_x = mmtostepx(dx);
+    if (steps_x != 0)
+    {
+        double vx = fabs((double)steps_x) / T;
+        if (vx > 40000.0)
+            vx = 40000.0;
+        step3.move_steps(steps_x, vx);
+    }
+    else
+    {
         step3.stop();
     }
 
-    const double TOL0 = 0.6 * 360.0 / (STEPS_FULL * MICROSTEPS * trk0.ratio);
-    const double TOL1 = 0.6 * 360.0 / (STEPS_FULL * MICROSTEPS * trk1.ratio);
+    PID p0, p1;
+    p0.kp = 80;
+    p1.kp = 80;
+    p0.ki = 5;
+    p1.ki = 5;
+    p0.kd = 20;
+    p1.kd = 20;
 
-    const double KP             = 50.0;
-    const double FF_TAPER_STEPS = 40.0;
-    const double RAMP_MS        = 250.0;
-    const double CAP_LEAD_MULT  = 1.30;
-    const double CAP_FOLL_MULT  = 3.00;
-    const uint32_t VEL_WIN_US   = 10000;
-
-    uint32_t t_start    = millis();
-    uint32_t last_us    = micros();
-    uint32_t last_vs_us = micros();
-    double   lead_pos_vs = NAN;
-    double   v_lead_meas = 0.0;
-
-    uint32_t dbg_it = 0, dbg_ms = millis(), dbg_last = 0;
+    uint32_t t_start_ms = millis();
+    uint32_t t_prev_us = micros();
 
     while (true)
     {
+        step1.poll();
+        step2.poll();
+        step3.poll();
         uint32_t now_us = micros();
-        double dt = (now_us - last_us) * 1e-6;
-        last_us = now_us;
-        if (dt <= 0.0) continue;
+        double dt = (now_us - t_prev_us) * 1e-6;
+        t_prev_us = now_us;
 
-        double a0 = trk0.update(as5600.readAngle());
-        double a1 = trk1.update(as5601.readAngle());
-        double x_moved = (double)(dx - step3.steps_to_go);
+        double tel = (millis() - t_start_ms) * 1e-3;
+        double s_raw = tel / T;
+        double s = s_raw > 1.0 ? 1.0 : s_raw;
 
-        double now_ms[3] = { (a0 - a0_st) * SPD0,
-                             (a1 - a1_st) * SPD1,
-                             x_moved };
-
-        double progress = now_ms[lead] / d_ms[lead];
-        if (progress < 0.0) progress = 0.0;
-        if (progress > 1.0) progress = 1.0;
-
-        double err[3];
-        for (int i = 0; i < 3; i++)
-            err[i] = d_ms[i] * progress - now_ms[i];
-
-        if (progress >= 1.0 - 1e-6 &&
-            fabs(err[0] / SPD0) < TOL0 &&
-            fabs(err[1] / SPD1) < TOL1 &&
-            labs(step3.steps_to_go) < 2)
+        double tgt0, tgt1;
+        if (use_cartesian)
         {
-            step1.stop(); step2.stop(); step3.stop();
-            Serial.print("move OK in "); Serial.print(millis() - t_start);
-            Serial.print(" ms, lead="); Serial.println(lead);
-            return true;
-        }
-        if ((uint32_t)(millis() - t_start) > timeout_ms) {
-            step1.stop(); step2.stop(); step3.stop();
-            Serial.print("move TIMEOUT  err0="); Serial.print(err[0], 1);
-            Serial.print(" err1="); Serial.print(err[1], 1);
-            Serial.print(" stg="); Serial.println(step3.steps_to_go);
-            return false;
-        }
-
-        if ((uint32_t)(now_us - last_vs_us) >= VEL_WIN_US) {
-            double dtv = (now_us - last_vs_us) * 1e-6;
-            if (!isnan(lead_pos_vs))
-                v_lead_meas = (now_ms[lead] - lead_pos_vs) / dtv;
-            lead_pos_vs = now_ms[lead];
-            last_vs_us  = now_us;
-        }
-
-        double ramp = fmin(1.0, (double)(millis() - t_start) / RAMP_MS);
-
-        // === 1) Команда ведущей оси ===
-        double err_lead_abs = d_ms[lead] - now_ms[lead];
-        double taper_lead   = fmin(1.0, fabs(err_lead_abs) / FF_TAPER_STEPS);
-        double v_ff_lead    = (err_lead_abs >= 0.0 ? +1.0 : -1.0)
-                            * vmax[lead] * taper_lead;
-        double u_lead       = err_lead_abs * KP;
-        double cap_lead     = vmax[lead] * ramp * CAP_LEAD_MULT;
-        double cmd_lead     = constrain(v_ff_lead + u_lead, -cap_lead, cap_lead);
-
-        // === 2) Команды остальных осей ===
-        double cmd[3];
-        for (int i = 0; i < 3; i++) {
-            if (i == lead) {
-                cmd[i] = cmd_lead;
-            } else {
-                double ratio = d_ms[i] / d_ms[lead];
-                double ff    = cmd_lead * ratio;
-                double cap_f = vmax[i] * ramp
-                             * fmax(1.0, fabs(ratio))
-                             * CAP_FOLL_MULT;
-                cmd[i] = constrain(ff + err[i] * KP, -cap_f, cap_f);
+            IKResult ik = solveIK(y0 + dy * s, z0 + dz * s);
+            if (ik.ok)
+            {
+                tgt0 = ik.theta0;
+                tgt1 = ik.theta1;
             }
-            if (fabs(cmd[i]) < 3.0) cmd[i] = 0.0;
+            else
+            {
+                tgt0 = start_a0 + (ik_end.theta0 - start_a0) * s;
+                tgt1 = start_a1 + (ik_end.theta1 - start_a1) * s;
+            }
+        }
+        else
+        {
+            tgt0 = start_a0 + (ik_end.theta0 - start_a0) * s;
+            tgt1 = start_a1 + (ik_end.theta1 - start_a1) * s;
         }
 
-        step1.set_speed(cmd[0]);
-        step2.set_speed(cmd[1]);
-        if (step3.step_mode) step3.speed_micro = cmd[2];
+        double ff0 = 0.0, ff1 = 0.0;
+        if (use_cartesian && s_raw > 0.0 && s_raw < 1.0)
+        {
+            const double EPS = 0.002;
+            double s_hi = s_raw + EPS;
+            if (s_hi > 1.0)
+                s_hi = 1.0;
+            double s_lo = s_raw - EPS;
+            if (s_lo < 0.0)
+                s_lo = 0.0;
+            double ds = s_hi - s_lo;
+            if (ds > 1e-6)
+            {
+                IKResult ik_hi = solveIK(y0 + dy * s_hi, z0 + dz * s_hi);
+                IKResult ik_lo = solveIK(y0 + dy * s_lo, z0 + dz * s_lo);
+                if (ik_hi.ok && ik_lo.ok)
+                {
+                    double dth0_ds = wrap180(ik_hi.theta0 - ik_lo.theta0) / ds;
+                    double dth1_ds = wrap180(ik_hi.theta1 - ik_lo.theta1) / ds;
+                    double ds_dt = 1.0 / T;
+                    ff0 = dth0_ds * ds_dt * STEPS_PER_DEG_M0;
+                    ff1 = dth1_ds * ds_dt * STEPS_PER_DEG_M1;
+                }
+            }
+        }
 
+        trk0.update(as5600.readAngle());
+        trk1.update(as5601.readAngle());
+        double a0w_now = wrap180(trk0.angle());
+        double k_now = belt_k_at(a0w_now);
+        double v0_joint_dps = ff0 / STEPS_PER_DEG_M0;
+        ff1 -= k_now * v0_joint_dps * STEPS_PER_DEG_M1;
+
+        double a1 = trk1.angle();
+        double a0w = wrap180(trk0.angle());
+        double a1w = wrap180(a1);
+
+        p0.calc(tgt0, a0w, dt);
+        p1.calc(tgt1, a1w, dt);
+
+        step1.set_speed(constrain(ff0 + p0.u, -VMAX_M0, VMAX_M0));
+        step2.set_speed(constrain(ff1 + p1.u, -VMAX_M1, VMAX_M1));
+
+        if (s >= 1.0 && !step3.is_moving())
+        {
+            double e0 = wrap180(ik_end.theta0 - a0w);
+            double e1 = wrap180(ik_end.theta1 - a1w);
+            if (fabs(e0) + fabs(e1) <= 1)
+                break;
+        }
+    }
+
+    step1.stop();
+    step2.stop();
+    step3.stop();
+    gx = x1;
+    gy = y1;
+    gz = z1;
+    x_position = gx;
+}
+
+bool parseNumber(const char *token, double &value)
+{
+    if (!token || !*token)
+        return false;
+
+    char *end;
+    value = strtod(token, &end);
+
+    return end != token && *end == '\0' && isfinite(value);
+}
+
+void processSerialCommand(char *line)
+{
+    char *args[5];
+    int count = 0;
+
+    char *token = strtok(line, " ,\t");
+
+    while (token && count < 5)
+    {
+        args[count++] = token;
+        token = strtok(nullptr, " ,\t");
+    }
+
+    if (token)
+    {
+        Serial.println("ERROR: too many arguments");
+        return;
+    }
+
+    if (count == 0)
+        return;
+
+    if (strcmp(args[0], "GETPOS") == 0 && count == 1)
+    {
+        trk0.update(as5600.readAngle());
+        trk1.update(as5601.readAngle());
+        forwardKinematics(trk0.angle(), trk1.angle(), gy, gz);
+        Serial.print("POS:");
+        Serial.print(gx, 3);
+        Serial.print(",");
+        Serial.print(gy, 3);
+        Serial.print(",");
+        Serial.print(gz, 3);
+        Serial.print(",");
+        Serial.print(trk0.angle(), 3);
+        Serial.print(",");
+        Serial.println(trk1.angle(), 3);
+        Serial.println("OK: GETPOS");
+    }
+    else if (strcmp(args[0], "MOVE") == 0)
+    {
+        if (count != 4 && count != 5)
+        {
+            Serial.println("ERROR: MOVE x y z [feed]");
+            return;
+        }
+
+        double x, y, z, feed = 60.0;
+
+        if (!parseNumber(args[1], x) ||
+            !parseNumber(args[2], y) ||
+            !parseNumber(args[3], z) ||
+            (count == 5 && !parseNumber(args[4], feed)) ||
+            feed <= 0)
+        {
+            Serial.println("ERROR: invalid MOVE arguments");
+            return;
+        }
+
+        if (!x_homed)
+        {
+            Serial.println(F("ERROR: X not homed; send HOME first"));
+            return;
+        }
+        move(x, y, z, feed);
+        Serial.println("OK: MOVE");
+    }
+
+    else if (strcmp(args[0], "LINK") == 0)
+    {
+        if (count != 3)
+        {
+            Serial.println("ERROR: LINK angle0 angle1");
+            return;
+        }
+
+        double a0, a1;
+
+        if (!parseNumber(args[1], a0) ||
+            !parseNumber(args[2], a1))
+        {
+            Serial.println("ERROR: invalid LINK arguments");
+            return;
+        }
+
+        set_link(a0, a1);
+        Serial.println("OK: LINK");
+    }
+
+    else if (strcmp(args[0], "AXIS0") == 0)
+    {
+        if (count != 2)
+        {
+            Serial.println("ERROR: AXIS0 angle");
+            return;
+        }
+
+        double angle;
+
+        if (!parseNumber(args[1], angle))
+        {
+            Serial.println("ERROR: invalid angle");
+            return;
+        }
+
+        moveAxis0Only(angle);
+        Serial.println("OK: AXIS0");
+    }
+
+    else if (strcmp(args[0], "AXIS1") == 0)
+    {
+        if (count != 2)
+        {
+            Serial.println("ERROR: AXIS1 angle");
+            return;
+        }
+        double angle;
+        if (!parseNumber(args[1], angle))
+        {
+            Serial.println("ERROR: invalid angle");
+            return;
+        }
+        moveAxis1Only(angle);
+        Serial.println("OK: AXIS1");
+    }
+
+    else if (strcmp(args[0], "MOVEX") == 0)
+    {
+        if (count != 2 && count != 3)
+        {
+            Serial.println("ERROR: MOVEX x [feed]");
+            return;
+        }
+        double x, feed = 60.0;
+        if (!parseNumber(args[1], x) ||
+            (count == 3 && !parseNumber(args[2], feed)) ||
+            feed <= 0)
+        {
+            Serial.println("ERROR: invalid MOVEX arguments");
+            return;
+        }
+        // Отдельное движение X: IK не нужен, суставные оси не задействуются.
+        moveXOnly(x, feed);
+        if (fabs(gx - x) < 1e-6)
+            Serial.println("OK: MOVEX");
+    }
+
+    else if (strcmp(args[0], "HOLD") == 0)
+    {
+        if (count != 3)
+        {
+            Serial.println("ERROR: HOLD angle0 angle1");
+            return;
+        }
+        double a0, a1;
+        if (!parseNumber(args[1], a0) || !parseNumber(args[2], a1))
+        {
+            Serial.println("ERROR: invalid HOLD angles");
+            return;
+        }
+        hold_target0 = a0;
+        hold_target1 = a1;
+
+        // PID gains: without kp both controllers output zero,
+        // so the motors never move toward the requested angles.
+        hold_pid0.kp = 80.0;
+        hold_pid1.kp = 80.0;
+        hold_pid0.ki = 0.0;
+        hold_pid1.ki = 0.0;
+        hold_pid0.kd = 0.0;
+        hold_pid1.kd = 0.0;
+
+        hold_pid0.reset();
+        hold_pid1.reset();
+        hold_prev_us = micros();
+        hold_active = true;
+        Serial.println("OK: HOLD started");
+    }
+    else if (strcmp(args[0], "STOPHOLD") == 0 && count == 1)
+    {
+        hold_active = false;
+        step1.stop();
+        step2.stop();
+        hold_pid0.reset();
+        hold_pid1.reset();
+        Serial.println("OK: HOLD stopped");
+    }
+
+    else if (strcmp(args[0], "MAGNET") == 0 && count == 1)
+    {
+        magnet_streaming = true;
+        magnet_stream_last_ms = 0;
+        Serial.println("Показания датчиков: поток запущен. Для остановки отправьте STOPMAGNET.");
+    }
+    else if (strcmp(args[0], "STOPMAGNET") == 0 && count == 1)
+    {
+        magnet_streaming = false;
+        Serial.println("Поток показаний остановлен.");
+    }
+
+    else if (strcmp(args[0], "GRAB") == 0 && count == 1)
+    {
+        grab();
+        Serial.println("OK: GRAB");
+    }
+
+    else if (strcmp(args[0], "RELEASE") == 0 && count == 1)
+    {
+        release();
+        Serial.println("OK: RELEASE");
+    }
+
+    else if (strcmp(args[0], "TOGGLE") == 0 && count == 1)
+    {
+        togleMag();
+        Serial.println("OK: TOGGLE");
+    }
+
+    else if ((strcmp(args[0], "HOME") == 0 || strcmp(args[0], "CALIB") == 0) && count == 1)
+    {
+        if (calib0())
+            Serial.println("OK: HOME");
+    }
+    else if (strcmp(args[0], "LED_ON") == 0 && count == 1)
+    {
+        digitalWrite(LED_PIN, HIGH);
+        Serial.println("OK: LED_ON");
+    }
+    else if (strcmp(args[0], "LED_OFF") == 0 && count == 1)
+    {
+        digitalWrite(LED_PIN, LOW);
+        Serial.println("OK: LED_OFF");
+    }
+
+    else
+    {
+        Serial.print("ERROR: unknown command: ");
+        Serial.println(args[0]);
+    }
+}
+
+void readSerialCommands()
+{
+    static char buffer[128];
+    static uint8_t index = 0;
+
+    while (Serial.available())
+    {
+        char c = Serial.read();
+
+        // Ctrl+C (ETX, 0x03) останавливает непрерывный вывод датчиков.
+        if ((uint8_t)c == 0x03 && magnet_streaming)
+        {
+            magnet_streaming = false;
+            index = 0;
+            Serial.println();
+            Serial.println("Поток показаний остановлен.");
+            continue;
+        }
+
+        if (c == '\n' || c == '\r')
+        {
+            if (index > 0)
+            {
+                buffer[index] = '\0';
+                processSerialCommand(buffer);
+                index = 0;
+            }
+        }
+        else if (index < sizeof(buffer) - 1)
+        {
+            buffer[index++] = c;
+        }
+        else
+        {
+            index = 0;
+            Serial.println("ERROR: command too long");
+        }
+    }
+}
+
+// ============================================================
+// Blocking hold: постоянно корректирует оба сустава к цели
+// Возврат: по timeout_ms (если > 0) или по любому байту из Serial
+//          (позволяет прервать HOLD, отправив что угодно)
+// ============================================================
+void hold_link_blocking(double target_ang0, double target_ang1,
+                        uint32_t timeout_ms = 0)
+{
+    PID p0, p1;
+    p0.kp = 80;
+    p0.ki = 20;
+    p0.kd = 10;
+    p0.i_limit = 500;
+    p1.kp = 80;
+    p1.ki = 20;
+    p1.kd = 10;
+    p1.i_limit = 500;
+
+    uint32_t t_prev_us = micros();
+    uint32_t t_start_ms = millis();
+
+    while (true)
+    {
         step1.poll();
         step2.poll();
         step3.poll();
 
-        // --------------------------------------------------------------
-        // Диагностика раз в секунду
-        // --------------------------------------------------------------
-        dbg_it++;
-        uint32_t m = millis();
-        if (m - dbg_ms >= 1000 && Serial.availableForWrite() >= 160) {
-            uint32_t n = dbg_it - dbg_last;
-            Serial.print("prog="); Serial.print(progress, 3);
-            Serial.print(" Hz=");   Serial.print(n * 1000.0 / (m - dbg_ms), 0);
-            Serial.print(" cmdL="); Serial.print(cmd_lead, 0);
-            Serial.print(" vL=");   Serial.print(v_lead_meas, 0);
-            Serial.print(" e0=");   Serial.print(err[0], 1);
-            Serial.print(" e1=");   Serial.print(err[1], 1);
-            Serial.print(" eX=");   Serial.print(err[2], 1);
-            Serial.print(" stg=");  Serial.println(step3.steps_to_go);
-            dbg_ms = m; dbg_last = dbg_it;
+        trk0.update(as5600.readAngle());
+        trk1.update(as5601.readAngle());
+
+        uint32_t now_us = micros();
+        double dt = (now_us - t_prev_us) * 1e-6;
+        t_prev_us = now_us;
+
+        double a0w = wrap180(trk0.angle());
+        double a1w = wrap180(trk1.angle());
+
+        // sat_limit передаём — иначе антивиндап в PID::calc не работает
+        p0.calc(target_ang0, a0w, dt, VMAX_M0);
+        p1.calc(target_ang1, a1w, dt, VMAX_M1);
+
+        step1.set_speed(constrain(p0.u, -VMAX_M0, VMAX_M0));
+        step2.set_speed(constrain(p1.u, -VMAX_M1, VMAX_M1));
+
+        // Прерывание по вводу с консоли (любой байт)
+        if (Serial.available())
+        {
+            while (Serial.available())
+                Serial.read();
+            break;
         }
+
+        if (timeout_ms > 0 && (millis() - t_start_ms) > timeout_ms)
+            break;
     }
+
+    step1.stop();
+    step2.stop();
 }
 
-// ---------------------------------------------------------------------------
-// АБСОЛЮТНОЕ движение: x_abs — целевая координата X в мм, 0 = home.
-// ---------------------------------------------------------------------------
-void move(double x_abs, double y, double z)
+// Захватить текущую позу и держать её
+void hold_current(uint32_t timeout_ms = 0)
 {
-    if (!x_homed) {
-        Serial.println("move: X not homed, call calib0() first");
-        return;
-    }
-    IKResult i = solveIK(y, z);
-    if (!i.ok) {
-        Serial.print("IK fail: r=");
-        Serial.print(sqrt(y * y + z * z), 1);
-        Serial.println(" mm");
-        return;
-    }
-    double dx = x_abs - current_x_mm();
-    move_xyz(dx, i.theta0, i.theta1);
+    trk0.update(as5600.readAngle());
+    trk1.update(as5601.readAngle());
+    hold_link_blocking(wrap180(trk0.angle()),
+                       wrap180(trk1.angle()),
+                       timeout_ms);
 }
 
-// ---------------------------------------------------------------------------
-// ОТНОСИТЕЛЬНОЕ движение: dx — смещение X в мм (старое поведение).
-// ---------------------------------------------------------------------------
-void move_rel(double dx, double y, double z)
+// Неблокирующий PID-контур удержания: команды Serial продолжают читаться.
+void updateHold()
 {
-    IKResult i = solveIK(y, z);
-    if (!i.ok) {
-        Serial.print("IK fail: r=");
-        Serial.print(sqrt(y * y + z * z), 1);
-        Serial.println(" mm");
+    if (!hold_active)
         return;
-    }
-    move_xyz(dx, i.theta0, i.theta1);
+
+    step1.poll();
+    step2.poll();
+    step3.poll();
+    trk0.update(as5600.readAngle());
+    trk1.update(as5601.readAngle());
+
+    uint32_t now_us = micros();
+    double dt = (now_us - hold_prev_us) * 1e-6;
+    hold_prev_us = now_us;
+
+    double a0 = wrap180(trk0.angle());
+    double a1 = wrap180(trk1.angle());
+    hold_pid0.calc(hold_target0, a0, dt, VMAX_M0);
+    hold_pid1.calc(hold_target1, a1, dt, VMAX_M1);
+
+    step1.set_speed(constrain(hold_pid0.u, -VMAX_M0, VMAX_M0));
+    step2.set_speed(constrain(hold_pid1.u, -VMAX_M1, VMAX_M1));
 }
 
-// ---------------------------------------------------------------------------
-// Захват
-// ---------------------------------------------------------------------------
-void grab()    { digitalWrite(14, 1); }
-void release() { digitalWrite(14, 0); }
-void togleMag(){ digitalWrite(14, !digitalRead(14)); }
-
-// ---------------------------------------------------------------------------
-// Хоминг X: едем до концевика, запоминаем home
-// ---------------------------------------------------------------------------
-void calib0()
-{
-    step3.set_speed(10000);
-    while (digitalRead(0)) {
-        step3.poll();
-    }
-    step3.stop();
-    x_home_steps = step3.total_steps;
-    x_homed      = true;
-    set_link(125, -160);
-}
-
-// ---------------------------------------------------------------------------
-// setup / loop
-// ---------------------------------------------------------------------------
 void setup()
 {
     Serial.begin(115200);
@@ -702,14 +1107,14 @@ void setup()
     digitalWrite(step1.PIN_STEP, LOW);
     step1.motor_sign = -1;
 
-    step2.PIN_DIR  = 19;
+    step2.PIN_DIR = 19;
     step2.PIN_STEP = 20;
     pinMode(step2.PIN_DIR, OUTPUT);
     pinMode(step2.PIN_STEP, OUTPUT);
     digitalWrite(step2.PIN_DIR, LOW);
     digitalWrite(step2.PIN_STEP, LOW);
 
-    step3.PIN_DIR  = 16;
+    step3.PIN_DIR = 16;
     step3.PIN_STEP = 17;
     pinMode(step3.PIN_DIR, OUTPUT);
     pinMode(step3.PIN_STEP, OUTPUT);
@@ -719,25 +1124,49 @@ void setup()
     pinMode(14, OUTPUT);
     pinMode(15, OUTPUT);
     pinMode(0, INPUT_PULLUP);
-    digitalWrite(15, HIGH);
+    x_homed = false;
+    digitalWrite(15, LOW);
 
-    calib0();
+    // hold_link_blocking(20, -40);
 
-    move( 35, 275,  20);
-    move( 35, 275,  10);
-    grab();
-    move( 35, 275, 100);
-    move(225, 130, 100);
-    move(225, 140,   10);
-    release();
-    move(225, 140,  50);
-    calib0();
+    // step3.move_steps(mmtostepx(120), 4000);
+    // while (step3.is_moving())
+    // {
+    //     step3.poll();
+    // }
+    // x_position = 120.0;
+    // set_link(120, -86);
 
-    Serial.print("final X = ");
-    Serial.print(current_x_mm(), 2);
-    Serial.println(" mm");
+    // move(40, 275, 20);
+    // move(40, 275, -10);
+    // grab();
+    // move(40, 275, 20);
+    // move(220, 165, 20);
+    // move(220, 165, 0);
+    // release();
+    // move(220, 165, 20);
+    // calib0();
 }
 
-void loop(){
+void loop()
+{
+    readSerialCommands();
+    updateHold();
 
+    if (magnet_streaming)
+    {
+        uint32_t now = millis();
+        if (now - magnet_stream_last_ms >= 100) // 10 Гц
+        {
+            magnet_stream_last_ms = now;
+            trk0.update(as5600.readAngle());
+            trk1.update(as5601.readAngle());
+
+            Serial.print("A0: ");
+            Serial.print(trk0.angle(), 2);
+            Serial.print(" deg | A1: ");
+            Serial.print(trk1.angle(), 2);
+            Serial.println(" deg");
+        }
+    }
 }
