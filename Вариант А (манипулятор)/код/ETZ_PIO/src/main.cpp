@@ -83,6 +83,8 @@ double hold_target0 = 0.0;
 double hold_target1 = 0.0;
 PID hold_pid0, hold_pid1;
 uint32_t hold_prev_us = 0;
+bool emergency_stop_latched = false;
+bool command_aborted = false;
 
 // ============================================================
 // Stepper
@@ -292,6 +294,44 @@ void grab() { digitalWrite(14, 1); }
 void release() { digitalWrite(14, 0); }
 void togleMag() { digitalWrite(14, !digitalRead(14)); }
 
+void triggerEmergencyStop()
+{
+    if (fabs(step3.speed_micro) >= 1.0)
+        x_homed = false;
+
+    step1.stop();
+    step2.stop();
+    step3.stop();
+    hold_active = false;
+    hold_pid0.reset();
+    hold_pid1.reset();
+    magnet_streaming = false;
+    emergency_stop_latched = true;
+    command_aborted = true;
+    Serial.println(F("ERROR: EMERGENCY STOP"));
+}
+
+bool pollEmergencyStop()
+{
+    bool requested = false;
+    // Discard queued input while moving so the emergency byte cannot sit behind another command.
+    while (Serial.available())
+    {
+        if ((uint8_t)Serial.read() == 0x03)
+            requested = true;
+    }
+
+    if (!requested)
+        return false;
+
+    if (!emergency_stop_latched)
+        triggerEmergencyStop();
+    else
+        command_aborted = true;
+
+    return true;
+}
+
 void set_link(double target_ang0, double target_ang1, uint32_t timeout_ms = 10000)
 {
     PID p0, p1;
@@ -301,6 +341,9 @@ void set_link(double target_ang0, double target_ang1, uint32_t timeout_ms = 1000
     uint32_t t0 = millis();
     while (true)
     {
+        if (pollEmergencyStop())
+            return;
+
         step1.poll();
         step2.poll();
         step3.poll();
@@ -334,6 +377,9 @@ void moveAxis0Only(double a0_target, uint32_t timeout_ms = 4000)
     uint32_t t0 = millis();
     while (true)
     {
+        if (pollEmergencyStop())
+            return;
+
         step1.poll();
         step3.poll();
         trk0.update(as5600.readAngle());
@@ -359,6 +405,9 @@ void moveAxis1Only(double a1_target, uint32_t timeout_ms = 4000)
     uint32_t t0 = millis();
     while (true)
     {
+        if (pollEmergencyStop())
+            return;
+
         step2.poll();
         step3.poll();
         trk1.update(as5601.readAngle());
@@ -387,6 +436,9 @@ bool calib0(uint32_t timeout_ms = 20000)
     step3.set_speed(10000); // Направление поиска оставлено как в исходной прошивке.
     while (digitalRead(0) == HIGH)
     {
+        if (pollEmergencyStop())
+            return false;
+
         step3.poll();
         if (millis() - started >= timeout_ms)
         {
@@ -531,6 +583,9 @@ void moveXOnly(double x_target, double feed_mm_s = 60.0,
     const uint32_t started = millis();
     while (step3.is_moving())
     {
+        if (pollEmergencyStop())
+            return;
+
         step3.poll();
         if (millis() - started >= timeout_ms)
         {
@@ -555,25 +610,30 @@ void move(double x1, double y1, double z1,
         Serial.println(F("ERROR: X not homed; send HOME first"));
         return;
     }
-    double x0 = gx, y0 = gy, z0 = gz;
-    double dx = x1 - x0, dy = y1 - y0, dz = z1 - z0;
     IKResult ik_end = solveIK(y1, z1);
     if (!ik_end.ok)
     {
         Serial.println(F("IK fail"));
         return;
     }
+
+    trk0.update(as5600.readAngle());
+    trk1.update(as5601.readAngle());
+    double start_a0 = trk0.angle();
+    double start_a1 = trk1.angle();
+    double y0, z0;
+    forwardKinematics(start_a0, start_a1, y0, z0);
+    gy = y0;
+    gz = z0;
+
+    double x0 = gx;
+    double dx = x1 - x0, dy = y1 - y0, dz = z1 - z0;
     double dist = sqrt(dx * dx + dy * dy + dz * dz);
     if (dist < 1e-3)
         return;
     double T = dist / feed_mm_s;
     if (T < 0.05)
         T = 0.05;
-
-    trk0.update(as5600.readAngle());
-    trk1.update(as5601.readAngle());
-    double start_a0 = trk0.angle();
-    double start_a1 = trk1.angle();
 
     bool use_cartesian = solveIK(y0, z0).ok;
     if (!use_cartesian)
@@ -605,6 +665,9 @@ void move(double x1, double y1, double z1,
 
     while (true)
     {
+        if (pollEmergencyStop())
+            return;
+
         step1.poll();
         step2.poll();
         step3.poll();
@@ -692,9 +755,10 @@ void move(double x1, double y1, double z1,
     step1.stop();
     step2.stop();
     step3.stop();
+    trk0.update(as5600.readAngle());
+    trk1.update(as5601.readAngle());
     gx = x1;
-    gy = y1;
-    gz = z1;
+    forwardKinematics(trk0.angle(), trk1.angle(), gy, gz);
     x_position = gx;
 }
 
@@ -730,6 +794,19 @@ void processSerialCommand(char *line)
 
     if (count == 0)
         return;
+
+    command_aborted = false;
+    if (strcmp(args[0], "RESETSTOP") == 0 && count == 1)
+    {
+        emergency_stop_latched = false;
+        Serial.println("OK: RESETSTOP");
+        return;
+    }
+    if (emergency_stop_latched && strcmp(args[0], "GETPOS") != 0)
+    {
+        Serial.println(F("ERROR: emergency stop latched; send RESETSTOP"));
+        return;
+    }
 
     if (strcmp(args[0], "GETPOS") == 0 && count == 1)
     {
@@ -774,6 +851,8 @@ void processSerialCommand(char *line)
             return;
         }
         move(x, y, z, feed);
+        if (command_aborted)
+            return;
         Serial.println("OK: MOVE");
     }
 
@@ -795,6 +874,8 @@ void processSerialCommand(char *line)
         }
 
         set_link(a0, a1);
+        if (command_aborted)
+            return;
         Serial.println("OK: LINK");
     }
 
@@ -815,6 +896,8 @@ void processSerialCommand(char *line)
         }
 
         moveAxis0Only(angle);
+        if (command_aborted)
+            return;
         Serial.println("OK: AXIS0");
     }
 
@@ -832,6 +915,8 @@ void processSerialCommand(char *line)
             return;
         }
         moveAxis1Only(angle);
+        if (command_aborted)
+            return;
         Serial.println("OK: AXIS1");
     }
 
@@ -852,6 +937,8 @@ void processSerialCommand(char *line)
         }
         // Отдельное движение X: IK не нужен, суставные оси не задействуются.
         moveXOnly(x, feed);
+        if (command_aborted)
+            return;
         if (fabs(gx - x) < 1e-6)
             Serial.println("OK: MOVEX");
     }
@@ -959,13 +1046,15 @@ void readSerialCommands()
     {
         char c = Serial.read();
 
-        // Ctrl+C (ETX, 0x03) останавливает непрерывный вывод датчиков.
-        if ((uint8_t)c == 0x03 && magnet_streaming)
+        if ((uint8_t)c == 0x03)
         {
-            magnet_streaming = false;
             index = 0;
-            Serial.println();
-            Serial.println("Поток показаний остановлен.");
+            while (Serial.available())
+                Serial.read();
+            if (!emergency_stop_latched)
+                triggerEmergencyStop();
+            else
+                command_aborted = true;
             continue;
         }
 
@@ -1013,6 +1102,9 @@ void hold_link_blocking(double target_ang0, double target_ang1,
 
     while (true)
     {
+        if (pollEmergencyStop())
+            break;
+
         step1.poll();
         step2.poll();
         step3.poll();
